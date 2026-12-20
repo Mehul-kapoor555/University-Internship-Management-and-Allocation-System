@@ -1,0 +1,19 @@
+# ============================================================================
+# Apache configuration for the Internship system.
+#
+# One line, one reason: PDF.js version 4 and later ship only as ES modules with
+# a .mjs extension, and browsers refuse to run a module unless the server sends
+# it as JavaScript. Apache installs that do not know the .mjs extension send it
+# as text/plain or application/octet-stream, the browser blocks it under strict
+# MIME checking for modules, and the agreement preview silently fails to load.
+#
+# If your Apache already knows .mjs this changes nothing.
+#
+# NOTE: after adding this, hard-refresh the browser (Ctrl+F5). A .mjs file that
+# was already fetched with the wrong type stays in the cache with that type,
+# so the page keeps failing until the cached copy is thrown away.
+# ============================================================================
+
+<IfModule mod_mime.c>
+    AddType text/javascript .mjs
+</IfModule>

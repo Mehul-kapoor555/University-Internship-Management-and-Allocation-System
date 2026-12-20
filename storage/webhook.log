@@ -1,0 +1,8 @@
+[2026-11-17 21:15:27] 200 accepted token=7405c2857223 kind=professor_assessment via=::1 — Final document recorded; waiting on remaining submissions.
+[2026-11-17 21:18:09] 200 accepted token=7405c2857223 kind=company_evaluation via=::1
+[2026-11-17 21:47:31] 200 accepted token=62dfa6b47d37 kind=company_evaluation via=::1 — Final document recorded; waiting on remaining submissions.
+[2026-11-17 21:48:35] 200 accepted token=62dfa6b47d37 kind=professor_assessment via=::1
+[2026-11-18 16:27:58] 401 REJECTED token=4af80c8f3292 kind=company_evaluation via=::1 — Invalid or missing secret.
+[2026-11-18 16:27:58] 404 REJECTED token=000000000000 kind=company_evaluation via=::1 — No placement matches that token.
+[2026-11-18 16:27:58] 400 REJECTED token=4af80c8f3292 kind=not_a_real_form via=::1 — Unknown form kind: not_a_real_form
+[2026-11-18 16:27:59] 200 accepted token=4af80c8f3292 kind=company_evaluation via=::1 — Submission 'company_evaluation' does not apply in state 'allocated'.

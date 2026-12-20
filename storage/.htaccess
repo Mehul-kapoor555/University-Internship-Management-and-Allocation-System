@@ -1,0 +1,26 @@
+# ============================================================================
+# Nothing under storage/ is served directly.
+#
+# Generated documents used to be fetched straight from this folder, and their
+# names are predictable: agreement_alloc_1.pdf, certificate_wf_41.pdf. Anyone
+# with no session at all could walk the ids and download every signed
+# agreement in the system, each carrying a student's name, their host, their
+# dates and four people's signatures.
+#
+# Every guard in this project is on a page, and a file served by Apache is not
+# a page, so the one thing the guard pattern did not cover was the one thing
+# that was exposed. Documents now go through document.php, which checks the
+# session and the requester's connection to the placement before streaming a
+# single byte.
+#
+# This also covers storage/documents/archive/ and storage/webhook.log.
+# ============================================================================
+
+<IfModule mod_authz_core.c>
+    Require all denied
+</IfModule>
+
+<IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+</IfModule>
