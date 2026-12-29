@@ -259,13 +259,24 @@ $transitions = $fsm->availableTransitions($state);
    this way turns the machine into a form you walk through, without changing the
    machine itself: every button below is still a real FSM transition.
 --------------------------------------------------------------------------- */
+/*
+ * Decisions used to be one step holding both RESULTS_PUBLISHED and
+ * POST_DECISION_INTEGRITY. The swap window now sits BETWEEN those two, so the
+ * pair had to come apart: a step whose states are not contiguous would light up
+ * the wrong dot while the cycle was somewhere else entirely.
+ *
+ * Each state belongs to exactly one step, and the steps read left to right in
+ * the order the cycle actually travels.
+ */
 $STEPS = [
     1 => ['label' => 'Setup',        'states' => ['DRAFT']],
     2 => ['label' => 'Applications', 'states' => ['APPLICATIONS_OPEN', 'APPLICATIONS_INTEGRITY']],
     3 => ['label' => 'Ranking',      'states' => ['RANKING_OPEN', 'RANKING_INTEGRITY']],
     4 => ['label' => 'Matching',     'states' => ['MATCHING_RUNNING', 'MATCHING_INTEGRITY']],
-    5 => ['label' => 'Decisions',    'states' => ['RESULTS_PUBLISHED', 'POST_DECISION_INTEGRITY']],
-    6 => ['label' => 'Complete',     'states' => ['FINAL_PUBLICATION']],
+    5 => ['label' => 'Decisions',    'states' => ['RESULTS_PUBLISHED']],
+    6 => ['label' => 'Swaps',        'states' => ['SWAP_WINDOW']],
+    7 => ['label' => 'Review',       'states' => ['POST_DECISION_INTEGRITY']],
+    8 => ['label' => 'Complete',     'states' => ['FINAL_PUBLICATION']],
 ];
 
 $currentStep = 0;
@@ -284,6 +295,7 @@ $STEP_NOW = [
     'MATCHING_RUNNING'        => 'The matching has been run and the stability verifier has checked it. Review the result before showing it to anyone.',
     'MATCHING_INTEGRITY'      => 'The result is verified and ready. Publishing it tells each matched student and asks them to accept or reject.',
     'RESULTS_PUBLISHED'       => 'Students are accepting or rejecting their placements.',
+    'SWAP_WINDOW'             => 'Every placement has an answer. Students holding something they ranked low can now be offered a rotation with each other. Plan the rotations, decide which to offer, and execute the ones everybody agrees to.',
     'POST_DECISION_INTEGRITY' => 'The decision window is closed. You can run another round for the students who were not placed, or finish the cycle.',
     'FINAL_PUBLICATION'       => 'The cycle is finished. Professors and companies have been told who they are getting.',
     'CANCELLED'               => 'This cycle was cancelled. Nothing is visible to students. Start a new cycle below when you are ready.',
@@ -303,7 +315,8 @@ $EFFECTS = [
     'matching_complete'   => 'Accepts the matching result and moves on to reviewing it.',
     'publish_to_students' => 'Each matched student is notified and emailed, and asked to accept or reject their placement.',
     'discard_and_rerun'   => 'Throws this matching result away and goes back so it can be run again.',
-    'close_decisions'     => 'Anyone who has not answered is given a simulated decision — roughly one in three declines. Students who answered keep their own choice.',
+    'close_decisions'     => 'Anyone who has not answered is given a simulated decision — roughly one in three declines. Students who answered keep their own choice. Then the swap window opens, because at that point every placement has an answer and the set of tradeable seats is finally settled.',
+    'close_swaps'         => 'Shuts the swap window for good. No placement is traded again, and the cycle moves on to deciding whether another matching round is needed.',
     'run_next_round'      => 'Runs the matching again for the students who were not placed, using the seats that are still free.',
     'finalise'            => 'Finishes the cycle. Professors and companies are told which students they are getting.',
     'cancel'              => 'Ends this cycle immediately. Students stop seeing any offers. This cannot be undone.',
@@ -322,6 +335,7 @@ $FORWARD = [
     'MATCHING_RUNNING'       => 'matching_complete',
     'MATCHING_INTEGRITY'     => 'publish_to_students',
     'RESULTS_PUBLISHED'      => 'close_decisions',
+    'SWAP_WINDOW'            => 'close_swaps',
 ];
 
 // Cancel is rendered separately, in red, and only exists where the machine
@@ -361,6 +375,32 @@ if ($state === 'DRAFT') {
     ")->fetchAll();
 }
 
+// Swaps: how far the swap market has got. Counted here so the step can say
+// where it stands in one line, rather than repeating the swaps screen.
+$swapSummary = null;
+if ($state === 'SWAP_WINDOW') {
+    $stmt = $db->prepare("
+        SELECT
+          (SELECT COUNT(*) FROM swap_rounds sr WHERE sr.cycle_id = ?) AS runs,
+          (SELECT COUNT(*) FROM swap_loops l
+             JOIN swap_rounds sr ON sr.id = l.swap_round_id
+            WHERE sr.cycle_id = ? AND l.status = 'proposed') AS proposed,
+          (SELECT COUNT(*) FROM swap_loops l
+             JOIN swap_rounds sr ON sr.id = l.swap_round_id
+            WHERE sr.cycle_id = ? AND l.status = 'offered') AS offered,
+          (SELECT COUNT(*) FROM swap_loops l
+             JOIN swap_rounds sr ON sr.id = l.swap_round_id
+            WHERE sr.cycle_id = ? AND l.status = 'executed') AS executed,
+          (SELECT COUNT(*) FROM swap_loop_members m
+             JOIN swap_loops l   ON l.id = m.swap_loop_id
+             JOIN swap_rounds sr ON sr.id = l.swap_round_id
+            WHERE sr.cycle_id = ? AND l.status = 'offered' AND m.response = 'pending') AS awaiting
+    ");
+    $cid = (int)$cycle['id'];
+    $stmt->execute([$cid, $cid, $cid, $cid, $cid]);
+    $swapSummary = $stmt->fetch();
+}
+
 // Matching: the round that was just produced.
 $latestRound = null;
 if (in_array($state, ['MATCHING_RUNNING', 'MATCHING_INTEGRITY'], true)) {
@@ -379,7 +419,7 @@ if (in_array($state, ['MATCHING_RUNNING', 'MATCHING_INTEGRITY'], true)) {
 // Decisions: who accepted, who rejected, and who decided it.
 $decisionRows = [];
 $decisionCounts = ['accepted' => 0, 'rejected' => 0, 'timed_out' => 0, 'pending' => 0];
-if (in_array($state, ['RESULTS_PUBLISHED', 'POST_DECISION_INTEGRITY', 'FINAL_PUBLICATION'], true)) {
+if (in_array($state, ['RESULTS_PUBLISHED', 'SWAP_WINDOW', 'POST_DECISION_INTEGRITY', 'FINAL_PUBLICATION'], true)) {
     $stmt = $db->prepare("
         SELECT a.decision, a.decision_source, a.decision_at, a.round_number,
                o.title,
@@ -426,7 +466,7 @@ require '../includes/header.php';
 <!-- ======================== WHERE YOU ARE ========================== -->
 <div class="card fsm-hero">
     <div class="fsm-hero-label">
-        <?= $isCancelled ? 'Cancelled' : 'Step ' . $currentStep . ' of 6' ?>
+        <?= $isCancelled ? 'Cancelled' : 'Step ' . $currentStep . ' of ' . count($STEPS) ?>
     </div>
     <h2 class="fsm-hero-state"><?= htmlspecialchars($stateDef['label'] ?? $state) ?></h2>
     <div class="fsm-hero-meta">
@@ -478,6 +518,46 @@ require '../includes/header.php';
 
         <p style="margin-top:14px;">
             <a href="<?= BASE_URL ?>/admin/offer-reviews.php">Open the full offers review page →</a>
+        </p>
+    </div>
+<?php endif; ?>
+
+<!-- ===================== STEP 6 — THE SWAP WINDOW =================== -->
+<?php if ($state === 'SWAP_WINDOW'): ?>
+    <div class="card">
+        <h2 class="section-heading" style="margin-top:0;">The swap market</h2>
+        <p style="font-size:14px;color:var(--slate);margin-top:0;">
+            The matching is stable, which means no single student and single offer would both
+            rather have each other. It does not mean nobody could do better: two or three students
+            can all move up their own lists at once by rotating seats, and none of them could have
+            reached that alone. Finding those rotations is what this step is for.
+        </p>
+
+        <?php if ($swapSummary): ?>
+            <div class="field-row"><span>Planning runs so far</span>
+                <span><?= (int)$swapSummary['runs'] ?> of 5</span></div>
+            <div class="field-row"><span>Proposed, not yet offered</span>
+                <span><?= (int)$swapSummary['proposed'] ?></span></div>
+            <div class="field-row"><span>Offered, waiting on students</span>
+                <span><?= (int)$swapSummary['offered'] ?>
+                    <?php if ((int)$swapSummary['awaiting'] > 0): ?>
+                        <span class="offer-meta">— <?= (int)$swapSummary['awaiting'] ?> answer(s) outstanding</span>
+                    <?php endif; ?>
+                </span></div>
+            <div class="field-row"><span>Executed</span>
+                <span><?= (int)$swapSummary['executed'] ?></span></div>
+        <?php endif; ?>
+
+        <p style="margin-top:14px;">
+            <a class="btn btn-primary" style="width:auto;" href="<?= BASE_URL ?>/admin/swaps.php">
+                Open the swap market &rarr;
+            </a>
+        </p>
+
+        <p style="font-size:13px;color:var(--slate-light);margin-bottom:0;">
+            Closing this window is final — nothing is traded afterwards, because the next steps
+            commit each placement to one specific host. The check on the Close button refuses to
+            close quietly over a rotation students are still answering.
         </p>
     </div>
 <?php endif; ?>

@@ -7,6 +7,7 @@ class EngineRunner
         'matching'            => 'engines/matching_engine.py',
         'stability_verifier'  => 'engines/stability_verifier.py',
         'supervisor_optimizer'=> 'engines/supervisor_optimizer.py',
+        'swap'                => 'engines/swap_engine.py',
     ];
 
     private static function pythonCmd(): string
