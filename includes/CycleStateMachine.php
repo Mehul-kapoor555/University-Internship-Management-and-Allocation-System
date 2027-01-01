@@ -292,10 +292,52 @@ class CycleStateMachine
 
     private function action_notify_all_applications_open(array $cycle): void
     {
+        // A5. The cycle takes ownership of its offer set at this exact moment.
+        //
+        // Deliberately before the notification. The whole transition runs inside
+        // one transaction, so if admission fails nothing is sent and the cycle
+        // does not open at all. A cycle that has told every student it is open
+        // but owns no offer set would be worse than one that refused to open.
+        //
+        // The method keeps its old name, and the string naming it in
+        // cycle_state_machine.php is untouched. runAction() resolves that string
+        // with method_exists() and returns silently when it does not match, so a
+        // rename that missed one of the two places would stop the notification
+        // AND the admission with no error anywhere. Not worth the tidier name.
+        $this->admitOpenOffersToCycle($cycle);
+
         $this->notifyAllOfRole('student',
             'Applications are open',
             'The internship cycle "' . $cycle['name'] . '" is now open. Browse offers and apply.',
             'info', '/internships.php');
+    }
+
+    /**
+     * Writes one `cycle_offers` row for every offer that is open right now.
+     *
+     * One row means "this offer belongs to this cycle". Offers are reused from
+     * cycle to cycle - starting a cycle reopens every closed offer - so without
+     * this table there is no way afterwards to say which offers a finished cycle
+     * actually ran with.
+     *
+     * INSERT IGNORE, not INSERT: the unique key on (cycle_id, offer_id) makes a
+     * repeat harmless, so admitting twice cannot fail the transition. Nothing fires
+     * this twice today - `reopen_applications` carries no on_transition - but a
+     * guard that costs one word is cheaper than one that has to be remembered.
+     *
+     * `added_at` is left out on purpose: DEFAULT CURRENT_TIMESTAMP fills it, and
+     * that timestamp is what separates the offers the cycle opened with from the
+     * ones admitted later by go-live.
+     */
+    private function admitOpenOffersToCycle(array $cycle): void
+    {
+        $stmt = $this->db->prepare("
+            INSERT IGNORE INTO cycle_offers (cycle_id, offer_id)
+            SELECT ?, o.id
+              FROM internship_offers o
+             WHERE o.status = 'open'
+        ");
+        $stmt->execute([(int)$cycle['id']]);
     }
 
     private function action_close_applications(array $cycle): void
@@ -327,11 +369,13 @@ class CycleStateMachine
         $this->notifyAllOfRole('company',
             'Rank your applicants',
             'Ranking is now open for cycle "' . $cycle['name'] . '". Please rank your applicants.',
-            'action', '/company/rank-applicants.php');
+            // Ranking moved onto the applicants page; the separate
+            // rank-applicants.php no longer exists.
+            'action', '/company/applicants.php');
         $this->notifyAllOfRole('professor',
             'Rank your applicants',
             'Ranking is now open for cycle "' . $cycle['name'] . '". Please rank your applicants.',
-            'action', '/professor/rank-applicants.php');
+            'action', '/professor/applicants.php');
     }
 
     private function action_close_ranking(array $cycle): void

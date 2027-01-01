@@ -25,7 +25,6 @@ $navByRole = [
         // rather than taking a second slot in the menu.
         ['My offers', BASE_URL . '/professor/my-offers.php', 'my-offers'],
         ['Applicants', BASE_URL . '/professor/applicants.php', 'applicants'],
-        ['Rank applicants', BASE_URL . '/professor/rank-applicants.php', 'rank-applicants'],
         ['My students', BASE_URL . '/professor/students.php', 'students'],
         // Two different roles, deliberately two different pages. "My tutees"
         // is the academic tutor role. "Placements I host" is the supervisor
@@ -41,7 +40,6 @@ $navByRole = [
         // mirroring how the coordinator reaches Add user from the Users page.
         ['My offers', BASE_URL . '/company/my-offers.php', 'my-offers'],
         ['Applicants', BASE_URL . '/company/applicants.php', 'applicants'],
-        ['Rank applicants', BASE_URL . '/company/rank-applicants.php', 'rank-applicants'],
         ['Placements I host', BASE_URL . '/company/hosted.php', 'hosted'],
         ['My profile', BASE_URL . '/profile.php', 'profile'],
     ],

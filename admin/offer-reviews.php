@@ -17,8 +17,19 @@ $activePage = 'offers-review';
 
 // Flash message handed back by offer-detail.php after a decision.
 $flash = '';
-if (isset($_GET['approved'])) {
-    $flash = 'Offer approved and published. The poster has been notified.';
+$flashWarn = '';
+if (isset($_GET['rescore'])) {
+    // The offer IS live - only the ranking rebuild failed. Saying "published"
+    // first matters: the coordinator must not press Go live again to fix this.
+    $flashWarn = 'Offer published, but the ranking rebuild failed. The offer is '
+               . 'live and students can see it. Rankings catch up at the next '
+               . 'close of applications.';
+} elseif (isset($_GET['live'])) {
+    $flash = 'Offer published. Students can see it now, and every ranking has '
+           . 'been recomputed.';
+} elseif (isset($_GET['approved'])) {
+    $flash = 'Offer approved. It is not visible to students until you publish it '
+           . 'with Go live, which you can do while applications are open.';
 } elseif (isset($_GET['rejected'])) {
     $flash = 'Offer rejected. The poster has been notified with your reason.';
 }
@@ -44,7 +55,10 @@ $offers = $db->query(
  */
 $q = trim($_GET['q'] ?? '');
 
-$VALID_STATUS = ['draft', 'open', 'closed', 'archived'];
+// Migration 022 renamed 'archived' to 'rejected' and added 'approved'.
+// These five are the whole vocabulary; anything else is not a status an offer
+// can hold, and the filter treats it as "all".
+$VALID_STATUS = ['draft', 'approved', 'open', 'closed', 'rejected'];
 $statusFilter = $_GET['status'] ?? '';
 if (!in_array($statusFilter, $VALID_STATUS, true)) {
     $statusFilter = '';          // anything unrecognised means "all"
@@ -75,7 +89,7 @@ if ($where) {
     $sql .= ' WHERE ' . implode(' AND ', $where);
 }
 // Waiting first, then live, then finished — the order a coordinator cares about.
-$sql .= " ORDER BY FIELD(o.status,'draft','open','closed','archived'), o.updated_at DESC";
+$sql .= " ORDER BY FIELD(o.status,'draft','approved','open','closed','rejected'), o.updated_at DESC";
 
 $stmt = $db->prepare($sql);
 $stmt->execute($params);
@@ -83,7 +97,9 @@ $allOffers = $stmt->fetchAll();
 
 // Counts for the filter buttons, so the page says how many of each there are
 // before you click. Not affected by the search box.
-$counts = ['draft' => 0, 'open' => 0, 'closed' => 0, 'archived' => 0];
+// Keyed on every status up front, so a status with no offers still shows its
+// tab with a zero rather than raising an undefined-key warning.
+$counts = ['draft' => 0, 'approved' => 0, 'open' => 0, 'closed' => 0, 'rejected' => 0];
 foreach ($db->query("SELECT status, COUNT(*) AS n FROM internship_offers GROUP BY status") as $row) {
     $counts[$row['status']] = (int)$row['n'];
 }
@@ -91,17 +107,24 @@ $totalOffers = array_sum($counts);
 
 // How each status reads on screen. 'closed' is an offer that filled up or was
 // closed afterwards — it was never rejected, so it does not say so.
+//
+// 'approved' and 'open' are two different things now. 'approved' is the
+// coordinator's yes on its own - students cannot see the offer. 'open' means it
+// has been published and is visible. Both read differently on purpose: two rows
+// labelled "Approved" would be unreadable side by side.
 $STATUS_LABEL = [
     'draft'    => 'Pending review',
-    'open'     => 'Approved',
+    'approved' => 'Approved · not live',
+    'open'     => 'Live',
     'closed'   => 'Closed',
-    'archived' => 'Rejected',
+    'rejected' => 'Rejected',
 ];
 $STATUS_BADGE = [
     'draft'    => 'badge-draft',
+    'approved' => 'badge-pending',
     'open'     => 'badge-open',
     'closed'   => 'badge-closed',
-    'archived' => 'badge-rejected',
+    'rejected' => 'badge-rejected',
 ];
 
 require '../includes/header.php';
@@ -114,6 +137,7 @@ require '../includes/header.php';
 </div>
 
 <?php if ($flash): ?><div class="alert alert-success"><?= htmlspecialchars($flash) ?></div><?php endif; ?>
+<?php if ($flashWarn): ?><div class="alert alert-error"><?= htmlspecialchars($flashWarn) ?></div><?php endif; ?>
 
 <?php if (empty($offers)): ?>
     <div class="card empty-state"><p>Nothing pending review.</p></div>

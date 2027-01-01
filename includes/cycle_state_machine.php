@@ -248,70 +248,14 @@ return [
                 'on_transition' => 'action_deactivate_cycle',
             ],
             'close_decisions' => [
-                // Closing decisions now opens the swap window rather than going
-                // straight to the review.
-                //
-                // Everything the swap market needs is settled at exactly this
-                // moment and not a moment earlier: every placement has an
-                // answer, so the pool of tradeable seats is finally known. A
-                // pending placement might still have become a rejection, and a
-                // rejected seat belongs to nobody, so planning rotations before
-                // this point would plan them around students who then vanish.
-                'target' => 'SWAP_WINDOW',
+                // Straight to the review step. The swap window used to sit
+                // between the two; the feature was removed from the project, so
+                // the chain is back to what it was before it existed.
+                'target' => 'POST_DECISION_INTEGRITY',
                 'label' => 'Close decision window',
                 'requires' => [],
-                // Unchanged: this is still what settles anyone who did not
-                // answer, and it is what hands the swap window a clean pool.
+                // This is what settles anyone who did not answer.
                 'on_transition' => 'action_timeout_pending_decisions',
-            ],
-        ],
-    ],
-
-    /*
-     * THE SWAP WINDOW
-     *
-     * The matching is stable and the verifier proved it: no single student and
-     * single offer would both rather have each other. That is not the same as
-     * nobody being able to do better. Two or three students can all move up
-     * their own preference lists at once by rotating seats between them, and no
-     * one of them could have reached that alone -- which is precisely why
-     * Gale-Shapley cannot find it and why this is a phase of its own rather
-     * than a change to the matcher.
-     *
-     * The window is a period of work by other people, like the application and
-     * ranking windows before it, and it is followed by the same review step it
-     * always was. Nothing about the states around it changed.
-     *
-     * Students are in visible_to because they answer a swap offer on their own
-     * placement page.
-     */
-    'SWAP_WINDOW' => [
-        'label' => 'Swap window open',
-        'description' => 'Every placement has an answer, so students holding a placement they ranked low can be offered a rotation with each other. The coordinator plans, reviews and offers the rotations; the students in each one all have to agree before anybody moves.',
-        'visible_to' => ['student', 'coordinator'],
-        'is_terminal' => false,
-        'transitions' => [
-            // A cycle can be abandoned from any step, not only at the start.
-            // Getting stuck part way through with no way out meant the only
-            // escape was editing the database by hand.
-            'cancel' => [
-                'target' => 'CANCELLED',
-                'label' => 'Cancel cycle',
-                'requires' => [],
-                // Stands the cycle down as well as marking it cancelled: a
-                // cancelled cycle is not the one the system should be running.
-                'on_transition' => 'action_deactivate_cycle',
-            ],
-            'close_swaps' => [
-                'target' => 'POST_DECISION_INTEGRITY',
-                'label' => 'Close the swap window',
-                // No action on purpose. Rotations are executed one at a time
-                // from admin/swaps.php, as and when their members all agree, so
-                // by the time the window closes there is nothing left to do.
-                // The check refuses to close over a rotation that students are
-                // still answering, and warns rather than fails so the
-                // coordinator can close anyway and say why.
-                'requires' => ['check_no_open_swap_offers'],
             ],
         ],
     ],

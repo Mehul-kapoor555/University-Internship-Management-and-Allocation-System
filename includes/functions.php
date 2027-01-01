@@ -52,6 +52,83 @@ function studentsCanApply(PDO $db): bool {
 }
 
 /**
+ * May a poster still rank their applicants, or accept and reject them?
+ *
+ * Only while the ranking window is open. The student side has had
+ * studentsCanApply() above since the beginning; the poster side had nothing at
+ * all, and the consequences were not symmetrical:
+ *
+ *  - A poster could reorder their list AFTER the matching had run. The
+ *    stability verifier reads `offer_rankings` live and keeps no snapshot of
+ *    what the matcher used, so a list changed in between makes it judge a
+ *    different market than the one the matching came from. It can report a
+ *    blocking pair that never existed - and the cycle cannot advance until that
+ *    check passes, so it could wedge with no explanation.
+ *
+ *  - A poster could reject an applicant after ranking closed, where it has no
+ *    effect at all: applyOfferRankingDefaults() is what acts on a rejection and
+ *    it runs once, on the close-ranking transition. The rejection looked like it
+ *    worked and changed nothing.
+ *
+ * RANKING_OPEN, and not a wider window, because that is exactly the period the
+ * coordinator has handed to the posters. `reopen_ranking` returns the cycle to
+ * this state, so reopening gives them their turn back with no special case.
+ */
+function postersCanRank(PDO $db): bool {
+    return cycleState($db) === 'RANKING_OPEN';
+}
+
+/**
+ * May an offer be created or changed right now?
+ *
+ * Posting is allowed while the cycle is being set up (DRAFT) and while
+ * applications are open. Not later: publishing an offer is what puts it into a
+ * cycle, and the Go live button is itself confined to the application window,
+ * so an offer posted after that has nowhere to go until the next cycle.
+ *
+ * Editing is narrower - DRAFT only - and has its own helper below.
+ */
+function offersCanBePosted(PDO $db): bool {
+    return in_array(cycleState($db), ['DRAFT', 'APPLICATIONS_OPEN'], true);
+}
+
+/**
+ * May an existing offer be edited right now?
+ *
+ * Only while the cycle is in DRAFT, which is before any student has seen an
+ * offer, applied to it, or ranked it. Once applications open the offer is part
+ * of a market people are acting on, and changing its required skills underneath
+ * them would invalidate applications that were valid when they were made.
+ *
+ * An offer posted DURING the application window and then rejected therefore
+ * cannot be fixed in that cycle; the poster submits a fresh one instead. That
+ * is a deliberate consequence of keeping this rule simple.
+ */
+function offersCanBeEdited(PDO $db): bool {
+    return cycleState($db) === 'DRAFT';
+}
+
+/**
+ * Write one line into an offer's history.
+ *
+ * The history is append-only: nothing in the project updates or deletes a row
+ * here. `internship_offers` holds only the CURRENT status and a single
+ * rejection_reason that the next decision overwrites, so without this table
+ * "why was this rejected last month" has no answer at all.
+ *
+ * The cycle is recorded as whatever is active at the time, and null is a
+ * legitimate answer - an offer can be posted when no cycle is running.
+ */
+function logOfferEvent(PDO $db, int $offerId, string $event,
+                       ?int $actorUserId = null, ?string $message = null): void {
+    $stmt = $db->prepare(
+        "INSERT INTO offer_history (offer_id, cycle_id, event, actor_user_id, message)
+         VALUES (?, ?, ?, ?, ?)"
+    );
+    $stmt->execute([$offerId, activeCycleId($db), $event, $actorUserId, $message]);
+}
+
+/**
  * Recomputes internship_offers.filled from the allocations that actually exist.
  *
  *     filled = number of allocations on this offer with decision = 'accepted'

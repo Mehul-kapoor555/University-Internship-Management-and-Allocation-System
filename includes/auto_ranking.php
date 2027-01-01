@@ -104,6 +104,7 @@ function applyStudentDefaults(PDO $db, ?int $cycleId): array
         'students_generated'          => 0,
         'students_manual'             => 0,
         'students_no_data'            => 0,
+        'prefs_pruned'                => 0,
         'engine_failures'             => [],
     ];
 
@@ -306,6 +307,70 @@ function applyStudentDefaults(PDO $db, ?int $cycleId): array
         $summary['students_generated']++;
     }
 
+    // ------------------------------------------------------------------
+    // A13. Drop preferences for offers the student no longer qualifies for.
+    //
+    // A student who removed a required skill after applying keeps the
+    // application - nothing here or anywhere else withdraws one - but the offer
+    // has stopped being something they qualify for, so it must not go into the
+    // matching as something they want.
+    //
+    // *** THIS IS THE ONE PLACE IN THIS FILE THAT TOUCHES A MANUAL ROW. ***
+    //
+    // Everywhere else `source = 'manual'` is left strictly alone, because the
+    // student chose and the generator does not overrule a choice. The carve-out
+    // is deliberate and as narrow as it can be: it deletes ONLY rows whose offer
+    // the student is not eligible for, and leaves the order of everything else
+    // exactly as they set it. A dead entry in a manual list is not a choice the
+    // student made - it is a choice that stopped being available.
+    //
+    // It runs AFTER the rebuild loop above, not before, and that ordering is
+    // load-bearing. The rebuild regenerates a list from `applications` without
+    // consulting eligibility, so pruning first would simply see the lapsed offer
+    // written straight back. Running last catches both kinds of list in one
+    // pass: generated lists after they are rebuilt, manual lists which the loop
+    // never touched.
+    //
+    // The verdict comes from `eligibility`, which the engine writes with the
+    // real rule. No copy of that rule lives in this file.
+    // ------------------------------------------------------------------
+    $lapsed = $db->prepare("
+        SELECT sp.student_id, sp.offer_id, o.title, st.user_id
+        FROM student_preferences sp
+        JOIN eligibility e
+          ON e.student_id = sp.student_id AND e.offer_id = sp.offer_id
+        JOIN internship_offers o ON o.id = sp.offer_id
+        JOIN students st ON st.id = sp.student_id
+        WHERE sp.cycle_id = ? AND e.is_eligible = 0
+        ORDER BY sp.student_id ASC, o.title ASC
+    ");
+    $lapsed->execute([$cycleId]);
+    $lapsedRows = $lapsed->fetchAll();
+
+    if ($lapsedRows) {
+        $dropPref = $db->prepare("
+            DELETE FROM student_preferences
+            WHERE student_id = ? AND offer_id = ? AND cycle_id = ?
+        ");
+        foreach ($lapsedRows as $row) {
+            $dropPref->execute([(int)$row['student_id'], (int)$row['offer_id'], $cycleId]);
+            $summary['prefs_pruned']++;
+
+            // A13 again: the student is told it lapsed, and told plainly that
+            // the application itself still stands.
+            notify(
+                $db,
+                (int)$row['user_id'],
+                'An application lapsed',
+                'You no longer meet the requirements for "' . $row['title'] . '", so it has '
+                    . 'been left out of this cycle\'s matching. The application itself has '
+                    . 'NOT been withdrawn and stays on your record.',
+                'warning',
+                '/applications.php'
+            );
+        }
+    }
+
     return $summary;
 }
 
@@ -328,6 +393,7 @@ function applyOfferRankingDefaults(PDO $db, ?int $cycleId): array
         'offers_generated' => 0,
         'offers_manual'    => 0,
         'offers_no_data'   => 0,
+        'ranks_pruned'      => 0,
         'engine_failures'  => [],
     ];
 
@@ -357,6 +423,16 @@ function applyOfferRankingDefaults(PDO $db, ?int $cycleId): array
     ");
     $countApplicantRanks = $db->prepare("SELECT COUNT(*) FROM applicant_rankings WHERE offer_id = ?");
 
+    // C7. A rejected applicant is never put into a generated ranking.
+    //
+    // This is the case where the poster has pressed Accept/Reject but has NOT
+    // ranked anybody by hand. There is still no ordering, so one is generated -
+    // but only over the applicants the poster kept. The order comes from the
+    // recommendation scores in `applicant_rankings`, exactly as before.
+    //
+    // 'accepted' and 'pending' both stay. Accept is a no-op by design: every
+    // applicant is already in the list, so accepting changes nothing and is left
+    // exactly as it was. Only Reject carries meaning.
     $orderedApplicants = $db->prepare("
         SELECT a.student_id
         FROM applications a
@@ -365,6 +441,7 @@ function applyOfferRankingDefaults(PDO $db, ?int $cycleId): array
         WHERE a.offer_id = ?
           AND a.cycle_id = ?
           AND a.status <> 'withdrawn'
+          AND a.status <> 'rejected'
         ORDER BY (ar.rank_position IS NULL) ASC,
                  ar.rank_position ASC,
                  a.applied_at ASC,
@@ -439,6 +516,61 @@ function applyOfferRankingDefaults(PDO $db, ?int $cycleId): array
         $summary['offers_generated']++;
     }
 
+    // ------------------------------------------------------------------
+    // C7. Take rejected applicants out of rankings that already exist.
+    //
+    // This is the half that the filter above cannot reach, and it is the case
+    // that actually bit: the poster opened their applicants page (which
+    // auto-ranks on open), THEN pressed Reject. The ranking was already written
+    // by then, so the rejected student is still sitting in it - and the matcher
+    // reads `offer_rankings`, not `applications.status`.
+    //
+    // The result was an offer with capacity 2 handing both seats to students the
+    // professor had rejected, while the one student they kept got nothing. No
+    // error, nothing in any log.
+    //
+    // *** THIS TOUCHES MANUAL ROWS TOO, and that is deliberate. ***
+    //
+    // A poster who ranked by hand and then rejected someone has said two things,
+    // and the rejection is the later and more specific of the two. Leaving a
+    // rejected student in a hand-made list would mean the matcher could still
+    // give them the seat, which is the exact bug. Everything else about the
+    // manual order is left alone - only the rejected rows go.
+    //
+    // Nothing needs to change in either engine. `matching_engine.py` and
+    // `stability_verifier.py` both read `offer_rankings`, so removing a row here
+    // is seen identically by both, and the matcher already skips a student it
+    // has not ranked (matching_engine.py:55) rather than failing on them.
+    // ------------------------------------------------------------------
+    $rejectedRanks = $db->prepare("
+        SELECT o_rank.offer_id, o_rank.student_id
+        FROM offer_rankings o_rank
+        JOIN applications a
+          ON a.offer_id = o_rank.offer_id
+         AND a.student_id = o_rank.student_id
+         AND a.cycle_id = o_rank.cycle_id
+        WHERE o_rank.cycle_id = ?
+          AND a.status = 'rejected'
+    ");
+    $rejectedRanks->execute([$cycleId]);
+    $toDrop = $rejectedRanks->fetchAll();
+
+    if ($toDrop) {
+        $dropRank = $db->prepare("
+            DELETE FROM offer_rankings
+            WHERE offer_id = ? AND student_id = ? AND cycle_id = ?
+        ");
+        foreach ($toDrop as $row) {
+            $dropRank->execute([(int)$row['offer_id'], (int)$row['student_id'], $cycleId]);
+            $summary['ranks_pruned']++;
+        }
+
+        // The ranks left behind are now 1,3,4... where one was removed. That is
+        // harmless: the matcher reads them as an ORDER BY, never as positions,
+        // so a gap changes nothing about who outranks whom. Renumbering them
+        // would mean rewriting rows the poster set by hand for no gain.
+    }
+
     return $summary;
 }
 
@@ -451,6 +583,7 @@ function describeStudentDefaults(array $s): string
     if ($s['students_auto_applied'])       $parts[] = $s['students_auto_applied'] . ' had ' . AUTO_APPLY_LIMIT . ' application(s) generated';
     $parts[] = $s['students_generated'] . ' preference list(s) generated';
     if ($s['students_manual'])             $parts[] = $s['students_manual'] . ' kept as manually ranked';
+    if ($s['prefs_pruned'])                $parts[] = $s['prefs_pruned'] . ' lapsed preference(s) dropped';
 
     $text = implode(', ', $parts) . '.';
 
@@ -479,6 +612,7 @@ function describeOfferRankingDefaults(array $s): string
     $parts[] = $s['offers_generated'] . ' ranking(s) generated';
     if ($s['offers_manual'])  $parts[] = $s['offers_manual'] . ' kept as manually ranked';
     if ($s['offers_no_data']) $parts[] = $s['offers_no_data'] . ' had no applicants left to rank';
+    if ($s['ranks_pruned'])   $parts[] = $s['ranks_pruned'] . ' rejected applicant(s) removed from rankings';
 
     $text = implode(', ', $parts) . '.';
 

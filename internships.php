@@ -12,8 +12,20 @@ $activePage = 'internships';
 // student to look at yet.
 $canBrowse = studentsCanBrowse($db);
 
+// Browsing and scoring are two different permissions.
+//
+// A student may keep LOOKING at the offers after the coordinator closes
+// applications - that is what $canBrowse above allows. What they may no longer
+// do is cause the engine to run, because the engine rewrites their rows in
+// `eligibility`, and the matching runs on those rows as they stood at the close.
+// Re-running it afterwards would quietly replace the answers the matching was
+// built on.
+//
+// So: the page still renders, the Refresh button and the first-visit auto-run
+// do not.
+$canApply = studentsCanApply($db);
+
 // Handle manual refresh (student only)
-$refreshMessage = '';
 $refreshError = '';
 $studentId = null;
 
@@ -23,19 +35,24 @@ if ($user['role'] === 'student' && $canBrowse) {
     $studentRow = $stmt->fetch();
     $studentId = $studentRow['id'] ?? null;
 
-    if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['refresh']) && $studentId) {
-        $result = EngineRunner::run('recommendation', ['student-id' => $studentId]);
-        if ($result['success']) {
-            $refreshMessage = "Ranking refreshed ({$result['data']['recommendations_written']} eligible offers, {$result['duration_ms']} ms).";
-        } else {
-            $refreshError = 'Refresh failed: ' . $result['error'];
-        }
-    }
-
-    // If no scores exist yet, run the engine automatically (first visit).
-    $stmt = $db->prepare("SELECT COUNT(*) FROM recommendation_scores WHERE student_id = ?");
+    // If the engine has never run for this student, run it once (first visit).
+    //
+    // This asks `eligibility`, not `recommendation_scores`. The score table only
+    // gets a row for an offer the student IS eligible for, so a student who
+    // qualifies for nothing leaves no trace in it — the count came back 0 on
+    // every single page load and MiniLM was re-run from scratch, 15–20 seconds,
+    // for ever, with nothing on screen to explain the wait.
+    //
+    // `eligibility` gets a row per offer whatever the verdict, so it answers
+    // "has the engine run for this student?" honestly. auto_ranking.php has
+    // asked the right table since it hit exactly this.
+    //
+    // The new credit floor makes this matter rather more than it did: a student
+    // below the minimum is eligible for nothing BY DESIGN, so what used to be an
+    // edge case is now the normal experience for every one of them.
+    $stmt = $db->prepare("SELECT COUNT(*) FROM eligibility WHERE student_id = ?");
     $stmt->execute([$studentId]);
-    if ($studentId && (int)$stmt->fetchColumn() === 0) {
+    if ($studentId && $canApply && (int)$stmt->fetchColumn() === 0) {
         $result = EngineRunner::run('recommendation', ['student-id' => $studentId]);
         if (!$result['success'] && !$refreshError) {
             $refreshError = 'Auto-ranking failed on first load: ' . $result['error'];
@@ -60,7 +77,7 @@ if ($user['role'] === 'student' && $studentId && $canBrowse) {
 
     // Eligible: driven by recommendation_scores (ranked)
     $sql = "SELECT rs.score, rs.rank_position, rs.explanation,
-                   ss.cosine_similarity, ss.coverage,
+                   ss.cosine_similarity, ss.skill_depth,
                    o.*, COALESCE(c.company_name, CONCAT(u.first_name, ' ', u.last_name)) AS poster_name
             FROM recommendation_scores rs
             JOIN internship_offers o ON o.id = rs.offer_id
@@ -79,8 +96,8 @@ if ($user['role'] === 'student' && $studentId && $canBrowse) {
     $eligibleOffers = $stmt->fetchAll();
 
     // Ineligible: all open offers NOT in recommendation_scores for this student.
-    // Rank ineligible ones just by coverage (informational, so students see what
-    // they *could* qualify for once they meet requirements).
+    // Shown for information, so students can see what they *could* qualify for
+    // once they meet the requirements.
     $sql = "SELECT o.*, e.reason AS ineligibility_reason,
                    COALESCE(c.company_name, CONCAT(u.first_name, ' ', u.last_name)) AS poster_name
             FROM internship_offers o
@@ -98,6 +115,28 @@ if ($user['role'] === 'student' && $studentId && $canBrowse) {
     $stmt = $db->prepare($sql);
     $stmt->execute($params);
     $ineligibleOffers = $stmt->fetchAll();
+
+    // A12. Every required skill this student is short of, per offer.
+    //
+    // `eligibility.reason` carries one blocker - the first the engine hit - which
+    // is enough for a verdict but makes a student fix one skill, come back, and
+    // be told about the next one. This is the whole list, in one query for all
+    // offers rather than one per card.
+    $gapsByOffer = [];
+    $stmt = $db->prepare(
+        "SELECT cg.offer_id, cg.gap_type, s.name,
+                os.minimum_proficiency AS needed
+         FROM competency_gaps cg
+         JOIN skills s ON s.id = cg.skill_id
+         LEFT JOIN offer_skills os
+                ON os.offer_id = cg.offer_id AND os.skill_id = cg.skill_id
+         WHERE cg.student_id = ?
+         ORDER BY cg.offer_id, s.name"
+    );
+    $stmt->execute([$studentId]);
+    foreach ($stmt->fetchAll() as $g) {
+        $gapsByOffer[(int)$g['offer_id']][] = $g;
+    }
 
     // Preload skills for all listed offers
     $allOfferIds = array_merge(array_column($eligibleOffers, 'id'), array_column($ineligibleOffers, 'id'));
@@ -178,7 +217,6 @@ require 'includes/header.php';
     <?php endif; ?>
 </div>
 
-<?php if ($refreshMessage): ?><div class="alert alert-success"><?= htmlspecialchars($refreshMessage) ?></div><?php endif; ?>
 <?php if ($refreshError): ?><div class="alert alert-error"><?= htmlspecialchars($refreshError) ?></div><?php endif; ?>
 
 <form method="GET" class="filter-bar">
@@ -193,11 +231,6 @@ require 'includes/header.php';
         Paid only
     </label>
     <button type="submit" class="btn btn-secondary">Filter</button>
-    <?php if ($user['role'] === 'student'): ?>
-        <form method="POST" style="margin:0;display:inline;">
-            <button type="submit" name="refresh" value="1" class="btn btn-secondary" style="margin:0;">↻ Refresh ranking</button>
-        </form>
-    <?php endif; ?>
 </form>
 
 <?php
@@ -240,7 +273,34 @@ function render_ranked_offer($offer, $skills, $gaps, $isEligible = true) {
                 <p style="margin-top:10px;font-size:13px;"><?= htmlspecialchars($offer['explanation']) ?></p>
             <?php endif; ?>
 
-            <?php if (!$isEligible && !empty($offer['ineligibility_reason'])): ?>
+            <?php
+            // A12. Prefer the full gap list over the single stored reason: the
+            // list contains that reason and everything after it. The reason text
+            // is still the fallback, and it is the only thing there is when the
+            // blocker is credits rather than a skill - competency_gaps.skill_id
+            // cannot be null, so a credit shortfall leaves no row here.
+            $offerGaps = $gapsByOffer[(int)$offer['id']] ?? [];
+            ?>
+            <?php if (!$isEligible && !empty($offerGaps)): ?>
+                <div style="margin-top:10px;font-size:13px;color:var(--clay-red);">
+                    <strong>Not eligible — what this offer needs from you:</strong>
+                    <ul style="margin:6px 0 0;padding-left:20px;">
+                        <?php foreach ($offerGaps as $g): ?>
+                            <li style="margin:3px 0;">
+                                <?= htmlspecialchars($g['name']) ?>
+                                <?php if (!empty($g['needed'])): ?>
+                                    at <?= htmlspecialchars($g['needed']) ?>
+                                <?php endif; ?>
+                                <span style="color:var(--slate-light);">
+                                    <?= $g['gap_type'] === 'missing'
+                                        ? '— not on your profile'
+                                        : '— you have it, but below that level' ?>
+                                </span>
+                            </li>
+                        <?php endforeach; ?>
+                    </ul>
+                </div>
+            <?php elseif (!$isEligible && !empty($offer['ineligibility_reason'])): ?>
                 <p style="margin-top:10px;font-size:13px;color:var(--clay-red);">
                     <strong>Not eligible:</strong> <?= htmlspecialchars($offer['ineligibility_reason']) ?>
                 </p>

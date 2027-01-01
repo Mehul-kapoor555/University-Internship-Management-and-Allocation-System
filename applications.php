@@ -162,11 +162,22 @@ if ($user['role'] === 'student' && $student) {
 $cycleId = activeCycleId($db);
 
 if ($user['role'] === 'student') {
+    // A13. The standing mark on an application whose requirements the student no
+    // longer meets.
+    //
+    // The verdict is read from `eligibility` rather than recomputed here. That
+    // table is written by the engine with the real rule, and saving the profile
+    // reruns the engine in the same request - so this stays correct without a
+    // second copy of the eligibility rule living in PHP, which is the thing most
+    // likely to drift out of step with the engine.
     $stmt = $db->prepare(
-        "SELECT a.*, o.title, o.type
+        "SELECT a.*, o.title, o.type,
+                e.is_eligible, e.reason AS lapse_reason
          FROM applications a
          JOIN internship_offers o ON o.id = a.offer_id
          JOIN students s ON s.id = a.student_id
+         LEFT JOIN eligibility e
+                ON e.student_id = a.student_id AND e.offer_id = a.offer_id
          WHERE s.user_id = ? AND a.cycle_id = ?
          ORDER BY a.applied_at DESC"
     );
@@ -305,7 +316,30 @@ require 'includes/header.php';
             <?php foreach ($rows as $r): ?>
                 <tr>
                     <td class="offer-meta">APP-<?= str_pad($r['id'], 4, '0', STR_PAD_LEFT) ?></td>
-                    <td><?= $user['role'] === 'student' ? htmlspecialchars($r['title']) : htmlspecialchars($r['student_name']) . ' · ' . htmlspecialchars($r['title']) ?></td>
+                    <td>
+                        <?= $user['role'] === 'student' ? htmlspecialchars($r['title']) : htmlspecialchars($r['student_name']) . ' · ' . htmlspecialchars($r['title']) ?>
+                        <?php
+                        // A13. Shown every visit until the skill comes back or the
+                        // application is withdrawn - a notification gets buried, a
+                        // row that keeps saying it does not. Only for the student's
+                        // own list: the other roles' queries do not select these
+                        // columns, hence the isset().
+                        $lapsed = $user['role'] === 'student'
+                               && isset($r['is_eligible'])
+                               && (int)$r['is_eligible'] === 0
+                               && $r['status'] === 'pending';
+                        ?>
+                        <?php if ($lapsed): ?>
+                            <div style="font-size:12px;color:var(--clay-red);margin-top:4px;">
+                                <strong>You no longer meet the requirements for this offer.</strong>
+                                <?php if (!empty($r['lapse_reason'])): ?>
+                                    <?= htmlspecialchars($r['lapse_reason']) ?>.
+                                <?php endif; ?>
+                                This application has <em>not</em> been withdrawn, and it
+                                counts again on its own if you restore the skill.
+                            </div>
+                        <?php endif; ?>
+                    </td>
                     <td><?= htmlspecialchars(date('d M Y', strtotime($r['applied_at']))) ?></td>
                     <td><span class="badge badge-<?= $r['status'] ?>"><?= htmlspecialchars($r['status']) ?></span></td>
                 </tr>

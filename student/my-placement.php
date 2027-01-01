@@ -18,13 +18,11 @@ require '../includes/auth.php';
 require '../includes/webhook_config.php';
 require '../includes/assessment_render.php';
 require '../includes/LifecycleStateMachine.php';
-require '../includes/SwapExecutor.php';
 requireRole(['student']);
 
 $me = currentUser();
 $activePage = 'my-placement';
 $engine = new LifecycleStateMachine($db);
-$swaps  = new SwapExecutor($db);
 
 $student = $db->prepare("SELECT id FROM students WHERE user_id = ?");
 $student->execute([$me['id']]);
@@ -41,42 +39,6 @@ $error   = $flash['error'] ?? '';
 // signing the agreement, and signing it again after a correction. They sign
 // first because they are the one certifying the details are correct.
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && $studentId) {
-
-    /*
-     * A swap offer is answered here too, and it is handled first and on its own
-     * because it has nothing to do with a workflow. During the swap window no
-     * placement has one yet -- workflows are spawned when the cycle finalises,
-     * which is several steps later -- so the ownership check below would reject
-     * every swap answer if they shared a path.
-     *
-     * SwapExecutor checks the member row against this student itself, so a
-     * crafted post cannot answer on somebody else's behalf.
-     */
-    if (($_POST['action'] ?? '') === 'swap_respond') {
-        $loopId = (int)($_POST['swap_loop_id'] ?? 0);
-        $choice = ($_POST['choice'] ?? '') === 'accept' ? 'accepted' : 'declined';
-        $res = $swaps->respond($loopId, (int)$studentId, $choice);
-
-        if (!$res['ok']) {
-            $error = $res['reason'];
-        } elseif ($choice === 'declined') {
-            $message = 'You have declined the swap, so nothing changes — you keep the placement '
-                     . 'you have now. That particular placement will not be offered to you again '
-                     . 'in this cycle.';
-        } elseif (($res['outcome'] ?? '') === 'executed') {
-            $message = 'Everyone agreed, so the swap has been made. Your new placement is below.';
-        } elseif (($res['outcome'] ?? '') === 'cancelled') {
-            $message = 'You accepted, but somebody else in the swap declined, so nobody moves. '
-                     . 'You keep the placement you have now.';
-        } else {
-            $message = 'You have accepted. The swap only happens if everyone else involved '
-                     . 'accepts too — you will be told either way.';
-        }
-
-        $_SESSION['lifecycle_flash'] = ['message' => $message, 'error' => $error];
-        header('Location: ' . $_SERVER['PHP_SELF']);
-        exit;
-    }
 
     $wfId  = (int)($_POST['workflow_id'] ?? 0);
     $trans = $_POST['transition'] ?? 'begin_documentation';
@@ -160,20 +122,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $studentId) {
     $_SESSION['lifecycle_flash'] = ['message' => $message, 'error' => $error];
     header('Location: ' . $_SERVER['PHP_SELF']);
     exit;
-}
-
-/*
- * The swap offer waiting on this student, if there is one, and what became of
- * any earlier ones. Both are independent of the lifecycle: a swap happens
- * before the paperwork exists at all.
- */
-$swapOffer   = $studentId ? $swaps->pendingForStudent((int)$studentId) : null;
-$swapHistory = [];
-if ($studentId) {
-    $cycleId = activeCycleId($db);
-    if ($cycleId !== null) {
-        $swapHistory = $swaps->historyForStudent((int)$studentId, $cycleId);
-    }
 }
 
 $placements = [];
@@ -266,137 +214,10 @@ require '../includes/header.php';
 <?php if ($message): ?><div class="alert alert-success"><?= htmlspecialchars($message) ?></div><?php endif; ?>
 <?php if ($error): ?><div class="alert alert-error"><?= htmlspecialchars($error) ?></div><?php endif; ?>
 
-<?php /* ---------------------------- SWAP OFFER ----------------------------
-         Shown above everything else, because it is the only thing on this page
-         with a deadline on it.
-
-         The other students in the rotation are counted, never named. A student
-         does not need to know whose seat they are taking in order to answer,
-         and naming them would say more about somebody else's placement than
-         this page is allowed to.                                            */ ?>
-<?php if ($swapOffer): ?>
-    <div class="card" style="border-left:3px solid var(--strait-blue, #1F4E8C);">
-        <h2 class="section-heading" style="margin-top:0;">You have been offered a swap</h2>
-
-        <p style="font-size:14px;color:var(--slate);margin-top:0;">
-            Another student would rather have your placement, and you would rather have theirs.
-            You can move up your own preference list by trading.
-        </p>
-
-        <div class="field-row">
-            <span>You hold now</span>
-            <span><strong><?= htmlspecialchars($swapOffer['from_offer_title']) ?></strong>
-                  — number <?= (int)$swapOffer['student_rank_from'] ?> on your list</span>
-        </div>
-        <div class="field-row">
-            <span>You would move to</span>
-            <span><strong><?= htmlspecialchars($swapOffer['to_offer_title']) ?></strong>
-                  — number <?= (int)$swapOffer['student_rank_to'] ?> on your list,
-                  <?= (int)$swapOffer['positions_gained'] ?> place(s) higher</span>
-        </div>
-        <div class="field-row">
-            <span>Hosted by</span>
-            <span><?= htmlspecialchars((string)$swapOffer['to_poster_name']) ?></span>
-        </div>
-        <div class="field-row">
-            <span>Others involved</span>
-            <span><?= (int)$swapOffer['others'] ?>
-                  other student<?= (int)$swapOffer['others'] === 1 ? '' : 's' ?></span>
-        </div>
-        <?php if ($swapOffer['respond_by']): ?>
-            <div class="field-row">
-                <span>Answer by</span>
-                <span><?= htmlspecialchars(date('d M Y, H:i', strtotime($swapOffer['respond_by']))) ?></span>
-            </div>
-        <?php endif; ?>
-
-        <div class="alert-warning" style="margin:14px 0;font-size:13px;">
-            <strong>Everyone involved has to agree, or nobody moves.</strong>
-            You cannot take the other placement until the student in it leaves, so if anybody
-            declines, the whole swap is off and you simply keep what you have.
-        </div>
-
-        <div style="display:flex;gap:10px;flex-wrap:wrap;">
-            <form method="post" style="margin:0;">
-                <input type="hidden" name="action" value="swap_respond">
-                <input type="hidden" name="swap_loop_id" value="<?= (int)$swapOffer['swap_loop_id'] ?>">
-                <input type="hidden" name="choice" value="accept">
-                <button type="submit" class="btn btn-primary" style="width:auto;"
-                        onclick="return confirm('Accept the swap? If everyone else accepts as well, you will move.');">
-                    Accept the swap
-                </button>
-            </form>
-            <form method="post" style="margin:0;">
-                <input type="hidden" name="action" value="swap_respond">
-                <input type="hidden" name="swap_loop_id" value="<?= (int)$swapOffer['swap_loop_id'] ?>">
-                <input type="hidden" name="choice" value="decline">
-                <button type="submit" class="btn btn-secondary" style="width:auto;"
-                        onclick="return confirm('Decline the swap? You keep the placement you have now, and this one will not be offered to you again.');">
-                    No thanks, I will stay
-                </button>
-            </form>
-        </div>
-
-        <p style="font-size:13px;color:var(--slate-light);margin:12px 0 0;">
-            Changing your mind is allowed and nothing is held against you. Declining only takes
-            this one placement off the table for you — you stay in for any other swap.
-        </p>
-    </div>
-<?php endif; ?>
-
-<?php /* What became of swap offers already answered, so a student is never left
-         wondering why nothing happened. */ ?>
-<?php if ($swapHistory): ?>
-    <div class="card">
-        <strong style="font-size:13px;">Swap offers in this cycle</strong>
-        <table style="margin-top:8px;font-size:13px;">
-            <thead><tr><th>Offer</th><th>You answered</th><th>Outcome</th></tr></thead>
-            <tbody>
-            <?php foreach ($swapHistory as $h): ?>
-                <tr>
-                    <td class="offer-meta">
-                        <?= htmlspecialchars($h['from_offer_title']) ?> &rarr;
-                        <?= htmlspecialchars($h['to_offer_title']) ?>
-                    </td>
-                    <td>
-                        <?php if ($h['response'] === 'pending'): ?>
-                            <span class="badge badge-pending">not yet</span>
-                        <?php else: ?>
-                            <span class="badge badge-<?= $h['response'] === 'accepted' ? 'accepted' : 'rejected' ?>">
-                                <?= htmlspecialchars($h['response']) ?></span>
-                            <?php if ($h['response_source'] === 'simulated'): ?>
-                                <span class="pill" style="background:#fef9c3;color:#854d0e;">simulated</span>
-                            <?php endif; ?>
-                        <?php endif; ?>
-                    </td>
-                    <td class="offer-meta">
-                        <?php if ($h['loop_status'] === 'executed'): ?>
-                            went through — you moved
-                        <?php elseif ($h['loop_status'] === 'cancelled'): ?>
-                            did not go ahead<?= $h['cancel_reason'] ? ' — ' . htmlspecialchars($h['cancel_reason']) : '' ?>
-                        <?php else: ?>
-                            waiting on the others
-                        <?php endif; ?>
-                    </td>
-                </tr>
-            <?php endforeach; ?>
-            </tbody>
-        </table>
-    </div>
-<?php endif; ?>
-
 <?php if (empty($placements)): ?>
     <div class="card empty-state">
-        <?php /* A student in the swap window holds a placement but has no
-                 workflow yet, so the old wording here told them they had
-                 nothing while a swap offer for it sat directly above. */ ?>
-        <?php if ($swapOffer || $swapHistory): ?>
-            <p>Your paperwork has not started yet. Your placement appears here in full once the
-               coordinator opens documentation for your cycle.</p>
-        <?php else: ?>
-            <p>You have no active placement yet. Once you accept a match and the coordinator begins
-               documentation, it will appear here.</p>
-        <?php endif; ?>
+        <p>You have no active placement yet. Once you accept a match and the coordinator begins
+           documentation, it will appear here.</p>
     </div>
 <?php else: ?>
     <?php foreach ($placements as $p): ?>

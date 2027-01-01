@@ -6,13 +6,16 @@ requireRole(['professor']);
 
 $user = currentUser();
 $activePage = 'applicants';
-$refreshMessage = '';
 $refreshError = '';
 
 // Applicants are shown for the cycle running now. Applications carry a cycle,
 // and without the filter an offer listed applicants from every cycle it has
 // ever been open in.
 $cycleId = activeCycleId($db);
+
+// Whether this poster may still change anything. See postersCanRank() in
+// functions.php for why the window is RANKING_OPEN and not wider.
+$canRank = postersCanRank($db);
 
 $stmt = $db->prepare("
     SELECT o.id, o.title, o.status, o.filled, o.capacity,
@@ -27,7 +30,7 @@ $offers = $stmt->fetchAll();
 
 $selectedOfferId = (int)($_GET['offer_id'] ?? 0);
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['application_id'])) {
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['application_id']) && $canRank) {
     $appId = (int)$_POST['application_id'];
     $newStatus = $_POST['new_status'] ?? '';
     if (in_array($newStatus, ['accepted', 'rejected'], true)) {
@@ -56,15 +59,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['application_id'])) {
     }
 }
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['refresh_rank']) && $selectedOfferId) {
-    $stmt = $db->prepare("SELECT id FROM internship_offers WHERE id = ? AND posted_by_user_id = ?");
-    $stmt->execute([$selectedOfferId, $user['id']]);
-    if ($stmt->fetch()) {
-        $result = EngineRunner::run('applicant_ranking', ['offer-id' => $selectedOfferId]);
-        if ($result['success']) {
-            $refreshMessage = "Ranking refreshed ({$result['data']['applicants_ranked']} applicants, {$result['duration_ms']} ms).";
-        } else {
-            $refreshError = 'Refresh failed: ' . $result['error'];
+
+/*
+ * Saving the poster's own order.
+ *
+ * This used to live on a separate "Rank applicants" page. Two pages listing the
+ * same people in two different orders - the algorithm's on one, the poster's on
+ * the other - was the confusing part, so the list here IS the ranking: the
+ * cards are dragged into place and saved in one step.
+ */
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['ranked_ids'])
+    && $selectedOfferId && $canRank) {
+    $rankedIds = json_decode($_POST['ranked_ids'], true);
+    if (is_array($rankedIds)) {
+        $own = $db->prepare("SELECT id FROM internship_offers WHERE id = ? AND posted_by_user_id = ?");
+        $own->execute([$selectedOfferId, $user['id']]);
+        if ($own->fetch()) {
+            $db->prepare("DELETE FROM offer_rankings WHERE offer_id = ? AND cycle_id = ?")
+               ->execute([$selectedOfferId, $cycleId]);
+            $ins = $db->prepare(
+                "INSERT INTO offer_rankings (offer_id, student_id, `rank`, cycle_id, source)
+                 VALUES (?, ?, ?, ?, 'manual')"
+            );
+            foreach ($rankedIds as $position => $studentId) {
+                $ins->execute([$selectedOfferId, (int)$studentId, $position + 1, $cycleId]);
+            }
+            $rankSaved = true;
         }
     }
 }
@@ -79,7 +99,9 @@ if ($selectedOfferId) {
     if ($selectedOffer) {
         $stmt = $db->prepare("SELECT COUNT(*) FROM applicant_rankings WHERE offer_id = ?");
         $stmt->execute([$selectedOfferId]);
-        if ((int)$stmt->fetchColumn() === 0) {
+        if ((int)$stmt->fetchColumn() === 0 && $canRank) {
+            // Outside the ranking window there is nothing to produce an ordering
+            // for, and this is a ~20 second engine run on every page open.
             $result = EngineRunner::run('applicant_ranking', ['offer-id' => $selectedOfferId]);
             if (!$result['success'] && !$refreshError) {
                 $refreshError = 'Auto-ranking failed: ' . $result['error'];
@@ -89,15 +111,22 @@ if ($selectedOfferId) {
         $stmt = $db->prepare("
             SELECT ar.*, a.status, a.applied_at, a.cover_letter,
                    s.matricola, s.program, s.total_cfu,
-                   u.first_name, u.last_name, u.email
+                   u.first_name, u.last_name, u.email,
+                   orank.`rank` AS manual_rank
             FROM applicant_rankings ar
             JOIN applications a ON a.id = ar.application_id
             JOIN students s ON s.id = ar.student_id
             JOIN users u ON u.id = s.user_id
+            LEFT JOIN offer_rankings orank
+                   ON orank.offer_id = ar.offer_id
+                  AND orank.student_id = ar.student_id
+                  AND orank.cycle_id = ?
             WHERE ar.offer_id = ? AND a.cycle_id = ?
-            ORDER BY ar.rank_position ASC
+            ORDER BY (orank.`rank` IS NULL) ASC,
+                     orank.`rank` ASC,
+                     ar.rank_position ASC
         ");
-        $stmt->execute([$selectedOfferId, $cycleId]);
+        $stmt->execute([$cycleId, $selectedOfferId, $cycleId]);
         $applicants = $stmt->fetchAll();
     }
 }
@@ -110,7 +139,6 @@ require '../includes/header.php';
     <p>Select one of your research offers to see applicants, ranked by fit.</p>
 </div>
 
-<?php if ($refreshMessage): ?><div class="alert alert-success"><?= htmlspecialchars($refreshMessage) ?></div><?php endif; ?>
 <?php if ($refreshError): ?><div class="alert alert-error"><?= htmlspecialchars($refreshError) ?></div><?php endif; ?>
 
 <?php if (empty($offers)): ?>
@@ -145,82 +173,198 @@ require '../includes/header.php';
                         <?= count($applicants) ?> applicant<?= count($applicants) == 1 ? '' : 's' ?> · ranked by fit
                     </p>
                 </div>
-                <form method="POST" style="margin:0;">
-                    <input type="hidden" name="offer_id" value="<?= $selectedOfferId ?>">
-                    <button type="submit" name="refresh_rank" value="1" class="btn btn-secondary" style="width:auto;">↻ Refresh ranking</button>
-                </form>
+                <?php if ($canRank): ?>
+                    <?php
+                    /*
+                     * This used to re-run the ranking engine - twenty seconds to
+                     * recompute numbers that cannot have changed. Nothing that
+                     * feeds them moves during the ranking window: student
+                     * profiles lock when applications close, offers can only be
+                     * edited in DRAFT, and no new applicant can arrive.
+                     *
+                     * What it does now is put the cards back into the order the
+                     * algorithm suggested, in the browser, instantly. It is the
+                     * only way back once a poster has saved an order of their
+                     * own. Nothing is written until they press Save.
+                     */
+                    ?>
+                    <button type="button" id="reset-order" class="btn btn-secondary" style="width:auto;">
+                        ↻ Reset
+                    </button>
+                <?php endif; ?>
             </div>
 
-            <?php foreach ($applicants as $app): ?>
-                <?php $scorePct = round((float)$app['final_score'] * 100); ?>
-                <div class="card rec-card">
-                    <div class="protocol">APP-<?= str_pad($app['application_id'], 4, '0', STR_PAD_LEFT) ?></div>
+            <?php if ($canRank): ?>
+                <p style="font-size:13px;color:var(--slate);margin:0 0 14px;">
+                    Drag the cards into the order you want, then save. The order you save is
+                    what the matching uses. Rejected applicants are left out of it entirely.
+                </p>
+            <?php else: ?>
+                <p style="font-size:13px;color:var(--slate);margin:0 0 14px;padding:10px 12px;
+                          background:var(--amber-bg);border-radius:6px;">
+                    <strong>The ranking window is not open.</strong>
+                    This is the order as it stood when ranking closed. You can open any
+                    applicant, but nothing here can be changed or reordered.
+                </p>
+            <?php endif; ?>
 
-                    <div class="rec-header">
-                        <div class="rec-score-ring rec-score-<?= $scorePct >= 70 ? 'high' : ($scorePct >= 45 ? 'mid' : 'low') ?>">
-                            <span class="rec-score-value"><?= $scorePct ?></span>
-                            <span class="rec-score-suffix">%</span>
-                        </div>
-                        <div style="flex:1;">
-                            <h3><?= htmlspecialchars($app['first_name'] . ' ' . $app['last_name']) ?></h3>
-                            <div class="offer-meta">
-                                <span><?= htmlspecialchars($app['matricola']) ?></span>
-                                <span><?= htmlspecialchars($app['program']) ?></span>
-                                <span><?= (int)$app['total_cfu'] ?> CFU</span>
-                                <span>Applied <?= htmlspecialchars(date('d M Y', strtotime($app['applied_at']))) ?></span>
-                                <span class="badge badge-<?= $app['status'] ?>"><?= htmlspecialchars($app['status']) ?></span>
-                            </div>
-                            <p style="margin-top:10px;"><?= htmlspecialchars($app['explanation']) ?></p>
-                        </div>
-                        <div style="display:flex;flex-direction:column;gap:6px;">
-                            <?php if ($app['status'] === 'pending'): ?>
-                                <form method="POST" style="margin:0;">
-                                    <input type="hidden" name="offer_id" value="<?= $selectedOfferId ?>">
-                                    <input type="hidden" name="application_id" value="<?= $app['application_id'] ?>">
-                                    <input type="hidden" name="new_status" value="accepted">
-                                    <button type="submit" class="btn btn-primary" style="width:auto;padding:6px 12px;font-size:12px;">Accept</button>
-                                </form>
-                                <form method="POST" style="margin:0;">
-                                    <input type="hidden" name="offer_id" value="<?= $selectedOfferId ?>">
-                                    <input type="hidden" name="application_id" value="<?= $app['application_id'] ?>">
-                                    <input type="hidden" name="new_status" value="rejected">
-                                    <button type="submit" class="btn btn-secondary" style="width:auto;padding:6px 12px;font-size:12px;">Reject</button>
-                                </form>
+            <?php
+            /*
+             * The list is a plain div, NOT a form, and the Save button lives in its
+             * own form below it.
+             *
+             * Each card carries its own Accept and Reject forms. If the list were a
+             * form those would be forms inside a form, which the HTML parser simply
+             * discards - the same defect that left the old Refresh button doing
+             * nothing for months. Keeping the list outside any form makes the
+             * Accept/Reject forms siblings rather than children, and script fills
+             * the hidden order field at submit time.
+             */
+            ?>
+            <div id="rank-list">
+            <?php $position = 0; ?>
+            <?php foreach ($applicants as $app): ?>
+                <?php
+                $position++;
+                $scorePct = round((float)$app['final_score'] * 100);
+                ?>
+                <div class="card pref-item"
+                     data-student-id="<?= (int)$app['student_id'] ?>"
+                     data-suggested="<?= (int)$app['rank_position'] ?>"
+                     <?= $canRank ? 'draggable="true"' : '' ?>
+                     style="display:flex;align-items:flex-start;gap:14px;padding:14px 16px;
+                            margin-bottom:10px;<?= $canRank ? 'cursor:move;' : '' ?>">
+
+                    <?php if ($canRank): ?>
+                        <span style="color:var(--slate-light);font-size:18px;line-height:1;">&#9776;</span>
+                    <?php endif; ?>
+                    <span class="pref-rank"
+                          style="font-weight:600;color:var(--strait-blue);min-width:18px;">
+                        <?= $position ?>
+                    </span>
+
+                    <span style="font-weight:600;font-size:13px;min-width:44px;
+                                 color:<?= $scorePct >= 62 ? 'var(--sea-green)' : ($scorePct >= 32 ? 'var(--mosaic-gold)' : 'var(--clay-red)') ?>;">
+                        <?= $scorePct ?>%
+                    </span>
+
+                    <div style="flex:1;min-width:0;">
+                        <a href="<?= BASE_URL ?>/professor/student-profile.php?student_id=<?= (int)$app['student_id'] ?>&offer_id=<?= $selectedOfferId ?>"
+                           style="font-weight:600;">
+                            <?= htmlspecialchars($app['first_name'] . ' ' . $app['last_name']) ?>
+                        </a>
+                        <div style="font-size:12px;color:var(--slate-light);margin-top:2px;">
+                            <?= htmlspecialchars($app['matricola']) ?> ·
+                            <?= htmlspecialchars($app['program']) ?> ·
+                            <?= (int)$app['total_cfu'] ?> CFU ·
+                            applied <?= htmlspecialchars(date('d M Y', strtotime($app['applied_at']))) ?>
+                            <?php if ($app['status'] !== 'pending'): ?>
+                                <span class="badge badge-<?= $app['status'] ?>" style="margin-left:4px;">
+                                    <?= htmlspecialchars($app['status']) ?>
+                                </span>
                             <?php endif; ?>
                         </div>
+                        <p style="font-size:12px;color:var(--slate);margin:6px 0 0;">
+                            <?= htmlspecialchars($app['explanation']) ?>
+                        </p>
                     </div>
 
-                    <div class="rec-signals">
-                        <div class="signal">
-                            <div class="signal-label">Semantic fit</div>
-                            <div class="signal-bar"><div class="signal-bar-fill" style="width: <?= round((float)$app['semantic_score'] * 100) ?>%;"></div></div>
-                            <div class="signal-value"><?= round((float)$app['semantic_score'] * 100) ?>%</div>
-                        </div>
-                        <div class="signal">
-                            <div class="signal-label">Skill coverage</div>
-                            <div class="signal-bar"><div class="signal-bar-fill" style="width: <?= round((float)$app['coverage_score'] * 100) ?>%;"></div></div>
-                            <div class="signal-value"><?= round((float)$app['coverage_score'] * 100) ?>%</div>
-                        </div>
-                        <div class="signal">
-                            <div class="signal-label">Academic fit</div>
-                            <div class="signal-bar"><div class="signal-bar-fill" style="width: <?= round((float)$app['academic_score'] * 100) ?>%;"></div></div>
-                            <div class="signal-value"><?= round((float)$app['academic_score'] * 100) ?>%</div>
-                        </div>
-                        <div class="signal">
-                            <div class="signal-label">Recency</div>
-                            <div class="signal-bar"><div class="signal-bar-fill" style="width: <?= round((float)$app['recency_score'] * 100) ?>%;"></div></div>
-                            <div class="signal-value"><?= round((float)$app['recency_score'] * 100) ?>%</div>
-                        </div>
-                    </div>
-
-                    <?php if (!empty($app['cover_letter'])): ?>
-                        <div style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border);">
-                            <div class="rec-gaps-label">Cover letter:</div>
-                            <p style="font-size:13px;margin-top:6px;"><?= nl2br(htmlspecialchars($app['cover_letter'])) ?></p>
+                    <?php if ($app['status'] === 'pending' && $canRank): ?>
+                        <div style="display:flex;flex-direction:column;gap:5px;">
+                            <form method="POST" style="margin:0;">
+                                <input type="hidden" name="offer_id" value="<?= $selectedOfferId ?>">
+                                <input type="hidden" name="application_id" value="<?= $app['application_id'] ?>">
+                                <input type="hidden" name="new_status" value="accepted">
+                                <button type="submit" class="btn btn-primary"
+                                        style="width:auto;padding:4px 10px;font-size:12px;">Accept</button>
+                            </form>
+                            <form method="POST" style="margin:0;">
+                                <input type="hidden" name="offer_id" value="<?= $selectedOfferId ?>">
+                                <input type="hidden" name="application_id" value="<?= $app['application_id'] ?>">
+                                <input type="hidden" name="new_status" value="rejected">
+                                <button type="submit" class="btn btn-secondary"
+                                        style="width:auto;padding:4px 10px;font-size:12px;">Reject</button>
+                            </form>
                         </div>
                     <?php endif; ?>
                 </div>
             <?php endforeach; ?>
+            </div>
+
+            <?php if ($canRank): ?>
+                <form method="POST" id="rank-save-form" style="margin-top:4px;">
+                    <input type="hidden" name="offer_id" value="<?= $selectedOfferId ?>">
+                    <input type="hidden" name="ranked_ids" id="ranked-ids">
+                    <button type="submit" class="btn btn-primary" style="width:auto;">Save ranking</button>
+                </form>
+            <?php endif; ?>
+
+            <script>
+            (function () {
+                var list = document.getElementById('rank-list');
+                if (!list) return;
+
+                function renumber() {
+                    list.querySelectorAll('.pref-item').forEach(function (el, i) {
+                        el.querySelector('.pref-rank').textContent = (i + 1);
+                    });
+                }
+                renumber();
+
+                var form = document.getElementById('rank-save-form');
+                if (!form) return;   // window closed: numbers only, nothing draggable
+
+                var dragging = null;
+                list.addEventListener('dragstart', function (e) {
+                    var item = e.target.closest('.pref-item');
+                    if (!item) return;
+                    dragging = item;
+                    item.style.opacity = '0.4';
+                });
+                list.addEventListener('dragend', function () {
+                    if (!dragging) return;
+                    dragging.style.opacity = '1';
+                    dragging = null;
+                    renumber();
+                });
+                list.addEventListener('dragover', function (e) {
+                    e.preventDefault();
+                    if (!dragging) return;
+                    var after = afterElement(list, e.clientY);
+                    if (after == null) list.appendChild(dragging);
+                    else list.insertBefore(dragging, after);
+                });
+                function afterElement(container, y) {
+                    var els = Array.prototype.slice.call(
+                        container.querySelectorAll('.pref-item:not([style*="opacity: 0.4"])'));
+                    return els.reduce(function (closest, child) {
+                        var box = child.getBoundingClientRect();
+                        var offset = y - box.top - box.height / 2;
+                        if (offset < 0 && offset > closest.offset) return { offset: offset, element: child };
+                        return closest;
+                    }, { offset: Number.NEGATIVE_INFINITY }).element;
+                }
+
+                var reset = document.getElementById('reset-order');
+                if (reset) {
+                    reset.addEventListener('click', function () {
+                        Array.prototype.slice.call(list.querySelectorAll('.pref-item'))
+                            .sort(function (a, b) {
+                                return parseInt(a.dataset.suggested, 10) - parseInt(b.dataset.suggested, 10);
+                            })
+                            .forEach(function (el) { list.appendChild(el); });
+                        renumber();
+                    });
+                }
+
+                form.addEventListener('submit', function () {
+                    var ids = Array.prototype.map.call(
+                        list.querySelectorAll('.pref-item'),
+                        function (el) { return parseInt(el.dataset.studentId, 10); });
+                    document.getElementById('ranked-ids').value = JSON.stringify(ids);
+                });
+            })();
+            </script>
 
         <?php endif; ?>
 

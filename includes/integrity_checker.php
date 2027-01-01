@@ -271,53 +271,6 @@ class IntegrityChecker
         return $this->check_verifier_confirms_stability($cycle);
     }
 
-    // ---- SWAP_WINDOW ----
-
-    /**
-     * Is any rotation still waiting on a student?
-     *
-     * A rotation that has been offered is a promise to the students in it: they
-     * were emailed, told a deadline, and told that everybody has to agree.
-     * Closing the window underneath them answers for them by default, and the
-     * default is no.
-     *
-     * This WARNS rather than fails, because sometimes closing anyway is the
-     * right call -- a deadline has passed, or the coordinator knows the answer
-     * is not coming. A warning makes the coordinator say so in writing, and the
-     * reason goes into the cycle's record.
-     *
-     * Rotations nobody has been told about yet are not counted. A proposal that
-     * is never offered costs nothing and holds nothing up.
-     */
-    public function check_no_open_swap_offers(array $cycle): array
-    {
-        $stmt = $this->db->prepare("
-            SELECT l.id, l.loop_size, l.respond_by,
-                   COUNT(m.id) AS awaiting
-            FROM swap_loops l
-            JOIN swap_rounds sr      ON sr.id = l.swap_round_id
-            JOIN swap_loop_members m ON m.swap_loop_id = l.id AND m.response = 'pending'
-            WHERE sr.cycle_id = ?
-              AND l.status = 'offered'
-            GROUP BY l.id, l.loop_size, l.respond_by
-        ");
-        $stmt->execute([(int)$cycle['id']]);
-        $open = $stmt->fetchAll();
-
-        $students = 0;
-        foreach ($open as $o) $students += (int)$o['awaiting'];
-
-        return [
-            'status'  => empty($open) ? 'pass' : 'warn',
-            'title'   => 'No swap offer left unanswered',
-            'message' => empty($open)
-                ? 'Every rotation that was offered has been settled.'
-                : count($open) . ' rotation(s) are still waiting on ' . $students
-                  . ' student(s). Closing the window now ends them, and nobody moves.',
-            'details' => $open,
-        ];
-    }
-
     // ---- POST_DECISION_INTEGRITY ----
 
     public function check_unmatched_pool_nonempty(array $cycle): array
